@@ -1,0 +1,335 @@
+"""CPU starter: temporal association on cached divider polylines."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+# 读取文件
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+# 写文件
+def save(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+#对点顺序，从小到大
+def ordered(points):
+    points = np.asarray(points, dtype=float)
+    if points.ndim != 2 or points.shape[1] != 2 or len(points) < 2:
+        raise ValueError("Each observation needs at least two XY points")
+    if points[0, 0] > points[-1, 0]:
+        points = points[::-1]
+    if not np.isfinite(points).all() or np.any(np.diff(points[:, 0]) <= 0):
+        raise ValueError("Starter expects forward-monotone polylines in corridor XY")
+    return points
+
+#提取候选线与特征，X轴重叠区间小于1或者Y中位数相差大于6舍去
+#实验内容#########################################################################################################
+def candidate_features(a, b, frame_gap):
+    """Extension point. Add one feature and test it in an ablation."""
+    pa, pb = a["points"], b["points"]
+    lo, hi = max(pa[0, 0], pb[0, 0]), min(pa[-1, 0], pb[-1, 0])
+    if hi - lo < 1 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 6:
+        return None
+    grid = np.linspace(lo, hi, 9)
+    ya = np.interp(grid, pa[:, 0], pa[:, 1])
+    yb = np.interp(grid, pb[:, 0], pb[:, 1])
+    separation = np.abs(ya - yb)
+    slope_a = (ya[-1] - ya[0]) / (hi - lo)
+    slope_b = (yb[-1] - yb[0]) / (hi - lo)
+    angle = abs(np.arctan(slope_a) - np.arctan(slope_b))
+    return [float(np.median(separation)), float(angle), hi - lo, frame_gap,
+            min(a["score"], b["score"])]
+
+#候选解放到scene里
+def prepare(scene):
+    for frame in scene["frames"]:
+        for obs in frame["observations"]:
+            obs["points"] = ordered(obs["points_xy_m"])
+            obs["station_m"] = frame["station_m"]
+
+#为当前帧寻找过去可能相匹配的线
+def frame_candidates(scene, index, lookback=3):
+    frames = scene["frames"]
+    for previous in frames[max(0, index - lookback):index]:
+        for old in previous["observations"]:
+            for new in frames[index]["observations"]:
+                features = candidate_features(old, new, frames[index]["frame_id"] - previous["frame_id"])
+                if features is not None:
+                    yield old, new, features
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-np.clip(x, -30, 30)))
+
+
+def train(args):
+    lookup = {s["scene_id"]: s["obs_to_ref"] for s in read(args.truth)}
+    xs, ys = [], []
+    for scene in read(args.input):
+        prepare(scene)
+        labels = lookup[scene["scene_id"]]
+        for index in range(len(scene["frames"])):
+            for old, new, feat in frame_candidates(scene, index):
+                xs.append(feat)
+                ys.append(float(labels[old["id"]] is not None and labels[old["id"]] == labels[new["id"]]))
+    if not xs or len(set(ys)) < 2:
+        raise ValueError("Training requires both positive and negative candidate pairs")
+    x, y = np.asarray(xs), np.asarray(ys)[:, None]
+    mean, scale = x.mean(axis=0), np.maximum(x.std(axis=0), 1e-6)
+    x = (x - mean) / scale
+    rng = np.random.default_rng(42)
+    w = rng.normal(0, 0.3, (x.shape[1], 16))
+    b = np.zeros(16)
+    v = rng.normal(0, 0.3, (16, 1))
+    c = np.zeros(1)
+    for _ in range(args.epochs):
+        order = rng.permutation(len(x))
+        for start in range(0, len(order), 128):
+            batch = order[start:start + 128]
+            z = x[batch] @ w + b
+            hidden = np.maximum(z, 0)
+            gradient = (sigmoid(hidden @ v + c) - y[batch]) / len(batch)
+
+            #反向传播
+            dz = (gradient @ v.T) * (z > 0)
+            w -= 0.05 * x[batch].T @ dz
+            b -= 0.05 * dz.sum(axis=0)
+            v -= 0.05 * hidden.T @ gradient
+            c -= 0.05 * gradient.sum(axis=0)
+    save(args.output, {name: value.tolist() for name, value in
+                      zip(("mean", "scale", "w", "b", "v", "c"), (mean, scale, w, b, v, c))})
+    print(f"Trained on {len(x)} pairs, positives {int(y.sum())}")
+
+#标线合并，实验内容
+###############################################################################################################
+def fuse_track(observations):
+    """Extension point. Compare equal weights with a justified update rule."""
+    if len(observations) == 1:
+        return [observations[0]["points"].tolist()]
+    intervals = [obs["points"] for obs in observations]
+    start = min(p[0, 0] for p in intervals)
+    end = max(p[-1, 0] for p in intervals)
+    xs = np.arange(start, end + 1e-9, 0.5)
+    values = np.zeros(len(xs))
+    support = np.zeros(len(xs))
+    for obs in observations:
+        points = obs["points"]
+        valid = (xs >= points[0, 0]) & (xs <= points[-1, 0])
+        values[valid] += np.interp(xs[valid], points[:, 0], points[:, 1])
+        support[valid] += 1
+    indices = np.flatnonzero(support)
+    chunks = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+    return [np.column_stack((xs[idx], values[idx] / support[idx])).tolist()
+            for idx in chunks if len(idx) >= 2]
+
+#两种预测，rule，stack和mlp
+def predict(args):
+    if args.method == "mlp" and args.model is None:
+        raise ValueError("--model is required for mlp")
+    model = {k: np.asarray(v) for k, v in read(args.model).items()} if args.model else {}
+    result = []
+    rng = np.random.default_rng(args.seed)
+    for scene in read(args.input):
+        prepare(scene)
+        for index, frame in enumerate(scene["frames"]):
+            shift = rng.normal(0, args.jitter) if args.jitter else 0
+            if index >= len(scene["frames"]) // 2:
+                shift += args.bias
+            for obs in frame["observations"]:
+                obs["points"][:, 1] += shift
+        owner, tracks, accepted, scores = {}, [], [], []
+        for index, frame in enumerate(scene["frames"]):
+            offers = []
+            if args.method != "stack":
+                for old, new, feat in frame_candidates(scene, index):
+                    if args.method == "rule":
+                        score = float(np.exp(-feat[0] - 2 * feat[1]))
+                    else:
+                        x = (np.asarray(feat) - model["mean"]) / model["scale"]
+                        h = np.maximum(x @ model["w"] + model["b"], 0)
+                        score = float(sigmoid(h @ model["v"] + model["c"])[0])
+                    scores.append([old["id"], new["id"], score])
+                    if score >= args.threshold:
+                        offers.append((score, old["id"], new["id"], owner[old["id"]]))
+            used = set()
+            by_id = {obs["id"]: obs for obs in frame["observations"]}
+            for score, old_id, new_id, track_id in sorted(offers, reverse=True):
+                if track_id in used or new_id in owner:
+                    continue
+                tracks[track_id].append(by_id[new_id])
+                owner[new_id] = track_id
+                used.add(track_id)
+                accepted.append([old_id, new_id])
+            for obs in frame["observations"]:
+                if obs["id"] not in owner:
+                    owner[obs["id"]] = len(tracks)
+                    tracks.append([obs])
+        vectors = [{"map_instance_id": index, "source_ids": [obs["id"] for obs in track],
+                    "parts_xy_m": fuse_track(track)} for index, track in enumerate(tracks)]
+        result.append({"scene_id": scene["scene_id"], "vectors": vectors,
+                       "accepted_pairs": accepted, "candidate_scores": scores})
+    save(args.output, {"method": args.method, "threshold": args.threshold, "jitter_m": args.jitter,
+                       "bias_m": args.bias, "seed": args.seed, "scenes": result})
+    print(f"Saved {len(result)} scenes to {args.output}")
+
+#安全除法，像是GPT干出来的防御编程
+def ratio(numerator, denominator):
+    return float(numerator / denominator) if denominator else None
+
+#评估预测场景正确度
+def assess_scene(pred, truth, tolerance):
+    refs = [np.asarray(line) for line in truth["references"].values()]
+    counts = [np.zeros(len(line), dtype=int) for line in refs]
+    labels = truth["obs_to_ref"]
+    errors = []
+    unmatched = 0.0
+    mixed = 0
+    for vector in pred["vectors"]:
+        known = {labels[oid] for oid in vector["source_ids"] if labels[oid] is not None}
+        mixed += len(known) > 1
+        seen = [np.zeros(len(line), dtype=bool) for line in refs]
+        for raw in vector["parts_xy_m"]:
+            points = ordered(raw)
+            for k, ref in enumerate(refs):
+                support = (ref[:, 0] >= points[0, 0]) & (ref[:, 0] <= points[-1, 0])
+                values = np.interp(ref[support, 0], points[:, 0], points[:, 1])
+                distance = np.abs(values - ref[support, 1])
+                seen[k][np.flatnonzero(support)[distance <= tolerance]] = True
+            samples = np.arange(points[0, 0], points[-1, 0], 0.5)
+            y = np.interp(samples, points[:, 0], points[:, 1])
+            nearest = np.full(len(samples), np.inf)
+            for ref in refs:
+                valid = (samples >= ref[0, 0]) & (samples <= ref[-1, 0])
+                separation = np.abs(y[valid] - np.interp(samples[valid], ref[:, 0], ref[:, 1]))
+                nearest[valid] = np.minimum(nearest[valid], separation)
+            errors.extend(nearest[nearest <= tolerance].tolist())
+            unmatched += float(np.count_nonzero(nearest > tolerance) * 0.5)
+        for count, mask in zip(counts, seen):
+            count += mask
+    hits = sum(int(np.count_nonzero(count)) for count in counts)
+    total = sum(len(count) for count in counts)
+    duplicate = sum(int(np.count_nonzero(count >= 2)) for count in counts)
+    def is_positive(a, b):
+        return labels[a] is not None and labels[a] == labels[b]
+    possible = sum(is_positive(a, b) for a, b, _ in pred["candidate_scores"])
+    correct = sum(is_positive(a, b) for a, b in pred["accepted_pairs"])
+    accepted = len(pred["accepted_pairs"])
+    return {"scene_id": pred["scene_id"], "coverage": ratio(hits, total),
+            "duplicate_coverage_x_m": duplicate * 0.5, "unmatched_prediction_x_m": unmatched,
+            "matched_lateral_mae_m": float(np.mean(errors)) if errors else None,
+            "matched_samples": len(errors), "mixed_tracks": mixed,
+            "candidate_positive_link_fraction": ratio(correct, possible),
+            "false_merge_rate": ratio(accepted - correct, accepted), "accepted_links": accepted}
+
+
+def evaluate(args):
+    dataset = read(args.input)
+    truth = {s["scene_id"]: s for s in read(args.truth)}
+    ids = [scene["scene_id"] for scene in dataset["scenes"]]
+    if len(ids) != len(set(ids)) or set(ids) != set(truth):
+        raise ValueError("Evaluation requires exactly one prediction for each scene in the chosen split")
+    rows = [assess_scene(s, truth[s["scene_id"]], args.tolerance) for s in dataset["scenes"]]
+    means = {}
+    for key in rows[0]:
+        if key == "scene_id":
+            continue
+        values = [row[key] for row in rows if row[key] is not None]
+        means[key] = float(np.mean(values)) if values else None
+    scores, positives = [], []
+    for scene in dataset["scenes"]:
+        labels = truth[scene["scene_id"]]["obs_to_ref"]
+        for a, b, score in scene["candidate_scores"]:
+            scores.append(score)
+            positives.append(labels[a] is not None and labels[a] == labels[b])
+    pr = []
+    if scores:
+        scores, positives = np.asarray(scores), np.asarray(positives)
+        for threshold in np.linspace(0, 1, 101):
+            accepted = scores >= threshold
+            tp = int(np.count_nonzero(accepted & positives))
+            pr.append({"threshold": round(float(threshold), 2),
+                       "precision": ratio(tp, int(accepted.sum())),
+                       "recall": ratio(tp, int(positives.sum()))})
+    save(args.output, {"method": dataset["method"], "tolerance_m": args.tolerance,
+                       "scene_mean": means, "scenes": rows, "candidate_pr": pr})
+    print(json.dumps(means, indent=2))
+
+
+def plot(args):
+    data = read(args.input)["scenes"]
+    scene = next((s for s in data if args.scene is None or s["scene_id"] == args.scene), None)
+    if scene is None:
+        raise ValueError("Scene ID was not found")
+    tracks = [
+        (v["map_instance_id"], np.asarray(part))
+        for v in scene["vectors"] for part in v["parts_xy_m"]
+    ]
+    if args.truth:
+        truth = next(s for s in read(args.truth) if s["scene_id"] == scene["scene_id"])
+        tracks = [(-1, np.asarray(p)) for p in truth["references"].values()] + tracks
+    if not tracks:
+        raise ValueError("No lines to plot")
+    points = np.concatenate([p for _, p in tracks])
+    xlo, ylo = np.floor(points.min(axis=0))
+    xhi, yhi = np.ceil(points.max(axis=0))
+    # Enlarge the lateral axis for easy inspection. The axis labels disclose this.
+    def screen(x, y):
+        return 80 + float(x - xlo) * 7, 55 + float(yhi - y) * 18
+    width, height = int(140 + (xhi - xlo) * 7), int(145 + (yhi - ylo) * 18)
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">',
+           '<rect width="100%" height="100%" fill="#fff"/>']
+    for x in range(int(np.ceil(xlo / 10)) * 10, int(xhi) + 1, 10):
+        u, _ = screen(x, yhi)
+        _, bottom = screen(x, ylo)
+        svg += [f'<line x1="{u}" x2="{u}" y1="52" y2="{bottom}" stroke="#ddd"/>',
+                f'<text x="{u}" y="{bottom+19}" font-size="11">{x}</text>']
+    for y in range(int(ylo), int(yhi) + 1, 2):
+        u, v = screen(xlo, y)
+        right, _ = screen(xhi, y)
+        svg += [f'<line x1="{u}" x2="{right}" y1="{v}" y2="{v}" stroke="#ddd"/>',
+                f'<text x="{u-32}" y="{v+4}" font-size="11">{y}</text>']
+    colors = ["#1769a0", "#d24736", "#007966", "#7b4696", "#bb7100"]
+    for index, polyline in tracks:
+        path = " ".join(f"{u:.2f},{v:.2f}" for u, v in (screen(x, y) for x, y in polyline))
+        style = ('stroke="#262626" stroke-width="3" stroke-dasharray="4 4"' if index == -1 else
+                 f'stroke="{colors[index % len(colors)]}" stroke-width="1.6"')
+        svg.append(f'<polyline points="{path}" fill="none" {style}/>')
+    svg.extend([f'<text x="45" y="26" font-size="14">Y (m) | reference dashed when provided</text>',
+                f'<text x="60" y="{height-20}" font-size="14">X (m) | lateral axis enlarged</text>', "</svg>"])
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("\n".join(svg), encoding="utf-8")
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    actions = cli.add_subparsers(required=True)
+    for name, func in [("train", train), ("predict", predict), ("evaluate", evaluate), ("plot", plot)]:
+        sub = actions.add_parser(name)
+        sub.set_defaults(action=func)
+        sub.add_argument("--input", required=True, type=Path)
+        sub.add_argument("--output", required=True, type=Path)
+        if name in {"train", "evaluate", "plot"}:
+            sub.add_argument("--truth", required=name != "plot", type=Path)
+        if name == "train":
+            sub.add_argument("--epochs", type=int, default=18)
+        if name == "predict":
+            sub.add_argument("--method", required=True, choices=["stack", "rule", "mlp"])
+            sub.add_argument("--model", type=Path)
+            sub.add_argument("--threshold", type=float, default=0.5)
+            sub.add_argument("--jitter", type=float, default=0.0)
+            sub.add_argument("--bias", type=float, default=0.0)
+            sub.add_argument("--seed", type=int, default=42)
+        if name == "evaluate":
+            sub.add_argument("--tolerance", type=float, default=0.65)
+        if name == "plot":
+            sub.add_argument("--scene")
+    args = cli.parse_args()
+    args.action(args)
+
+
+if __name__ == "__main__":
+    main()
