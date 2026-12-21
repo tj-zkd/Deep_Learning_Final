@@ -1,5 +1,6 @@
 """CPU starter: temporal association on cached divider polylines."""
 import argparse
+from html import escape
 import json
 from pathlib import Path
 
@@ -260,20 +261,47 @@ def evaluate(args):
 
 
 def plot(args):
-    data = read(args.input)["scenes"]
-    scene = next((s for s in data if args.scene is None or s["scene_id"] == args.scene), None)
+    data = read(args.input)
+    scene = next((s for s in data["scenes"] if args.scene is None or s["scene_id"] == args.scene), None)
     if scene is None:
         raise ValueError("Scene ID was not found")
-    tracks = [
-        (v["map_instance_id"], np.asarray(part))
-        for v in scene["vectors"] for part in v["parts_xy_m"]
-    ]
+    scene_id = scene["scene_id"]
+    tracks = []
+    labels = {}
     if args.truth:
-        truth = next(s for s in read(args.truth) if s["scene_id"] == scene["scene_id"])
-        tracks = [(-1, np.asarray(p)) for p in truth["references"].values()] + tracks
+        truth = next(s for s in read(args.truth) if s["scene_id"] == scene_id)
+        labels = truth.get("obs_to_ref", {})
+        # 真值线列出对应的原始观测，即使没有观测也保留参考线。
+        by_ref = {}
+        for oid, rid in labels.items():
+            by_ref.setdefault(rid, []).append(oid)
+        for rid, points in truth["references"].items():
+            ids = ", ".join(by_ref.get(rid, [])) or "无"
+            title = f"场景 {scene_id} · 参考线 ID {rid}\n对应观测：{ids}"
+            tracks.append((-1, np.asarray(points), title))
+
+    for vector in scene["vectors"]:
+        index = vector["map_instance_id"]
+        ids = vector.get("source_ids", [])
+        details = [f"场景 {scene_id} · {data.get('method', '预测')} · 地图实例 ID {index}",
+                   "来源折线：" + (", ".join(ids) or "未提供")]
+        if labels:
+            # 按真值分组，便于发现同一预测实例混入了不同参考线的观测。
+            groups = {}
+            for oid in ids:
+                groups.setdefault(labels.get(oid), []).append(oid)
+            for rid, observations in groups.items():
+                ref = f"参考线 ID {rid}" if rid is not None else "无可靠匹配"
+                details.append(f"{ref} ← {', '.join(observations)}")
+        parts = vector["parts_xy_m"]
+        for number, part in enumerate(parts, 1):
+            title = "\n".join(details)
+            if len(parts) > 1:
+                title += f"\n线段 {number}/{len(parts)}"
+            tracks.append((index, np.asarray(part), title))
     if not tracks:
         raise ValueError("No lines to plot")
-    points = np.concatenate([p for _, p in tracks])
+    points = np.concatenate([p for _, p, _ in tracks])
     xlo, ylo = np.floor(points.min(axis=0))
     xhi, yhi = np.ceil(points.max(axis=0))
     # Enlarge the lateral axis for easy inspection. The axis labels disclose this.
@@ -293,13 +321,15 @@ def plot(args):
         svg += [f'<line x1="{u}" x2="{right}" y1="{v}" y2="{v}" stroke="#ddd"/>',
                 f'<text x="{u-32}" y="{v+4}" font-size="11">{y}</text>']
     colors = ["#1769a0", "#d24736", "#007966", "#7b4696", "#bb7100"]
-    for index, polyline in tracks:
+    svg.append("<style>polyline:hover { stroke-width: 4; cursor: crosshair; }</style>")
+    for index, polyline, title in tracks:
         path = " ".join(f"{u:.2f},{v:.2f}" for u, v in (screen(x, y) for x, y in polyline))
         style = ('stroke="#262626" stroke-width="3" stroke-dasharray="4 4"' if index == -1 else
                  f'stroke="{colors[index % len(colors)]}" stroke-width="1.6"')
-        svg.append(f'<polyline points="{path}" fill="none" {style}/>')
+        svg.append(f'<polyline points="{path}" fill="none" {style}>'
+                   f'<title>{escape(title)}</title></polyline>')
     svg.extend([f'<text x="45" y="26" font-size="14">Y (m) | reference dashed when provided</text>',
-                f'<text x="60" y="{height-20}" font-size="14">X (m) | lateral axis enlarged</text>', "</svg>"])
+                f'<text x="60" y="{height-20}" font-size="14">X (m) | lateral axis enlarged   ·   在浏览器中悬停查看折线 ID 与来源</text>', "</svg>"])
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(svg), encoding="utf-8")
 
