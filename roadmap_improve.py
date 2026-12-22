@@ -35,8 +35,21 @@ def candidate_features(a, b, frame_gap):
     """Extension point. Add one feature and test it in an ablation."""
     pa, pb = a["points"], b["points"]
     lo, hi = max(pa[0, 0], pb[0, 0]), min(pa[-1, 0], pb[-1, 0])
-    if hi - lo < 1 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 6:   
-        return None                          #x轴中位数距离大于6直接抛弃，y轴最大距离差超过1也直接抛弃
+
+    ##原方案：y轴中位数距离大于6直接抛弃，x轴重叠不超过1也直接抛弃
+    # if hi - lo < 1 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 6:   
+    #     return None                  
+
+    #改进方案
+    if  hi - lo <0:
+        overlap_x = 0
+    else:
+        overlap_x = hi - lo
+
+    if pa[0,0]-pb[-1,0] > 3 or pb[0,0] - pa[-1,0] >3 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 3:
+        return None
+
+
     grid = np.linspace(lo, hi, 9)
     ya = np.interp(grid, pa[:, 0], pa[:, 1])
     yb = np.interp(grid, pb[:, 0], pb[:, 1])
@@ -44,8 +57,8 @@ def candidate_features(a, b, frame_gap):
     slope_a = (ya[-1] - ya[0]) / (hi - lo)
     slope_b = (yb[-1] - yb[0]) / (hi - lo)
     angle = abs(np.arctan(slope_a) - np.arctan(slope_b))
-    return [float(np.median(separation)), float(angle), hi - lo, frame_gap,
-            min(a["score"], b["score"])]
+    return [float(np.median(separation)), float(angle), overlap_x, frame_gap,
+            min(a["score"], b["score"])]     #5个特征：y轴差距，角度差，重叠长度，帧间隔，置信分数
 
 #候选解放到scene里
 def prepare(scene):
@@ -124,10 +137,29 @@ def fuse_track(observations):
         valid = (xs >= points[0, 0]) & (xs <= points[-1, 0])
         values[valid] += np.interp(xs[valid], points[:, 0], points[:, 1])
         support[valid] += 1
-    indices = np.flatnonzero(support)
+    # 融合插值改动：同一轨迹内的首尾线性插值，保留有观测处的等权平均。
+    max_gap_m = 3.0  # 按原始端点的 X 间距判断，设为 0 可关闭补线。
+    valid = support > 0
+    ys = np.divide(values, support, out=np.zeros_like(values), where=valid)
+
+    # 按起点排序，始终记录已覆盖区域最右侧的端点，避免重叠折线造成假空隙。
+    intervals.sort(key=lambda p: p[0, 0])
+    x_left, y_left = intervals[0][-1]
+    for points in intervals[1:]:
+        x_right, y_right = points[0]
+        if 0 < x_right - x_left <= max_gap_m:
+            gap = (xs > x_left) & (xs < x_right)
+            ys[gap] = np.interp(xs[gap], [x_left, x_right], [y_left, y_right])
+            valid[gap] = True
+        if points[-1, 0] > x_left:
+            x_left, y_left = points[-1]
+
+    # 超过阈值的空隙仍分段输出。
+    indices = np.flatnonzero(valid)
     chunks = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
-    return [np.column_stack((xs[idx], values[idx] / support[idx])).tolist()
+    return [np.column_stack((xs[idx], ys[idx])).tolist()
             for idx in chunks if len(idx) >= 2]
+    # 改动结束
 
 #两种预测，rule，stack和mlp
 def predict(args):
