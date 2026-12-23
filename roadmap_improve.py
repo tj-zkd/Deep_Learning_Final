@@ -182,7 +182,7 @@ def predict(args):
             if args.method != "stack":
                 for old, new, feat in frame_candidates(scene, index):
                     if args.method == "rule":
-                        score = float(np.exp(-feat[0] - 2 * feat[1]))
+                        score = float(np.exp(-feat[0] * 0.5 - 2 * feat[1]))
                     else:
                         x = (np.asarray(feat) - model["mean"]) / model["scale"]
                         h = np.maximum(x @ model["w"] + model["b"], 0)

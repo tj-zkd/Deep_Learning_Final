@@ -34,6 +34,19 @@ python roadmap.py plot --input runs/mlp.json --truth data/val_truth.json --scene
 python roadmap.py predict --input data/test.json --method mlp --model runs/model.json --output runs/test_submission.json
 ```
 
+```bash
+python -m pip install -r requirements.txt
+python roadmap_improve.py train --input data/train.json --truth data/train_truth.json --output my_runs1/model.json
+python roadmap_improve.py predict --input data/val.json --method stack --output my_runs1/stack.json
+python roadmap_improve.py predict --input data/val.json --method rule --output my_runs1/rule.json
+python roadmap_improve.py predict --input data/val.json --method mlp --model my_runs1/model.json --output my_runs1/mlp.json
+python roadmap_improve.py evaluate --input my_runs1/stack.json --truth data/val_truth.json --output my_runs1/stack_metrics.json
+python roadmap_improve.py evaluate --input my_runs1/rule.json --truth data/val_truth.json --output my_runs1/rule_metrics.json
+python roadmap_improve.py evaluate --input my_runs1/mlp.json --truth data/val_truth.json --output my_runs1/mlp_metrics.json
+python roadmap_improve.py plot --input my_runs1/mlp.json --truth data/val_truth.json --scene scene-0103 --output my_runs1/mlp.svg
+python roadmap_improve.py predict --input data/test.json --method mlp --model my_runs1/model.json --output my_runs1/test_submission.json
+```
+
 Windows 若使用 Python 启动器，可将 python 换成 py -3。图形可用浏览器打开，横向轴有放大。修改阈值时为 predict 增加 --threshold，固定容差运行各组 evaluate。candidate_pr 记录候选对的阈值扫描结果，最终地图的 false_merge_rate 统计实际接受的关联，mixed_tracks 统计同时吸收多条真值实例的输出。重复覆盖和未匹配长度沿走廊 X 轴采样，使用米作单位。
 
 需要运行真实 RGB 分支时，使用对应的 *_rgb.json 和 *_rgb_truth.json。先冻结基础方法再在 RGB 分支验证可考查跨噪声来源的泛化。若使用 RGB 训练集重训，请和直接迁移分开报告。附加实验可使用 --jitter 或 --bias，分别模拟逐帧随机横移和后半段同向横移，以米为单位。
