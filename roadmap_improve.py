@@ -379,7 +379,7 @@ def main():
         if name in {"train", "evaluate", "plot"}:
             sub.add_argument("--truth", required=name != "plot", type=Path)
         if name == "train":
-            sub.add_argument("--epochs", type=int, default=50)    #这里改训练轮数，个人不习惯用脚本
+            sub.add_argument("--epochs", type=int, default=75)    #这里改训练轮数，个人不习惯用脚本
         if name == "predict":
             sub.add_argument("--method", required=True, choices=["stack", "rule", "mlp"])
             sub.add_argument("--model", type=Path)
