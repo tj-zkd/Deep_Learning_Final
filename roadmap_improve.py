@@ -29,59 +29,65 @@ def ordered(points):
         raise ValueError("Starter expects forward-monotone polylines in corridor XY")
     return points
 
-#提取候选线与特征，X轴重叠区间小于1或者Y中位数相差大于6舍去
+# 端部方向与双向外推误差
 #实验内容#########################################################################################################
-def endpoint_error(pa, pb):
-    """沿相邻端点各自的方向双向外推，返回平均横向误差（m）。"""
+def endpoint_geometry(pa, pb):
+    """用相邻端点各自最多 3 m 的观测，返回局部方向差（弧度）和外推误差（m）。"""
     left, right = sorted((pa, pb), key=lambda p: p[0, 0])
     x1, y1 = left[-1]
     x2, y2 = right[0]
     gap = x2 - x1
-    if gap <= 0:
-        return 0.0  # 重叠或相接时没有需要外推的空隙
     # 在各自真实观测范围内取最多 3 m 估计局部斜率
     start = max(left[0, 0], x1 - 3.0)
     end = min(right[-1, 0], x2 + 3.0)
     k1 = (y1 - np.interp(start, *left.T)) / (x1 - start)
     k2 = (np.interp(end, *right.T) - y2) / (end - x2)
+    angle = float(abs(np.arctan(k1) - np.arctan(k2)))
+    if gap <= 0:
+        return angle, 0.0
     forward = abs(y1 + k1 * gap - y2)
     backward = abs(y2 - k2 * gap - y1)
-    return float((forward + backward) / 2)
+    return angle, float((forward + backward) / 2)
 
 
-def candidate_features(a, b, frame_gap, use_endpoint=True, use_overlap=True):
+def endpoint_error(pa, pb):
+    """保留原外推误差接口。"""
+    return endpoint_geometry(pa, pb)[1]
+
+
+def candidate_features(a, b, frame_gap, use_endpoint=True, use_overlap=True, geometry="signed"):
     """Extension point. Add one feature and test it in an ablation."""
     pa, pb = a["points"], b["points"]
     lo, hi = max(pa[0, 0], pb[0, 0]), min(pa[-1, 0], pb[-1, 0])
 
-    ##原方案：y轴中位数距离大于6直接抛弃，x轴重叠不超过1也直接抛弃
-    # if hi - lo < 1 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 6:   
-    #     return None                  
-
-    #改进方案
-    if  hi - lo <0:
-        overlap_x = 0
-    else:
-        overlap_x = hi - lo
-
-    if pa[0,0]-pb[-1,0] > 3 or pb[0,0] - pa[-1,0] >3 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 3:
+    # 第三维保留正负号；第七维仍为非负的重叠比例。
+    signed_overlap = hi - lo
+    overlap_x = max(0.0, signed_overlap)
+    if signed_overlap < -3 or abs(np.median(pa[:, 1]) - np.median(pb[:, 1])) > 3:
         return None
 
-
-    grid = np.linspace(lo, hi, 9)
-    ya = np.interp(grid, pa[:, 0], pa[:, 1])
-    yb = np.interp(grid, pb[:, 0], pb[:, 1])
-    separation = np.abs(ya - yb)
-    # 保留原版空隙角度为 0 的约定，相接时避免除零。
-    angle = 0.0
     if hi > lo:
+        # 有重叠时保持原来的九点采样和方向差
+        grid = np.linspace(lo, hi, 9)
+        ya = np.interp(grid, pa[:, 0], pa[:, 1])
+        yb = np.interp(grid, pb[:, 0], pb[:, 1])
+        distance = np.median(np.abs(ya - yb))
         slope_a = (ya[-1] - ya[0]) / (hi - lo)
         slope_b = (yb[-1] - yb[0]) / (hi - lo)
         angle = abs(np.arctan(slope_a) - np.arctan(slope_b))
-    features = [float(np.median(separation)), float(angle), overlap_x, frame_gap,
-            min(a["score"], b["score"])]     #5个特征：y轴差距，角度差，重叠长度，帧间隔，置信分数
+        error = 0.0
+    else:
+        # 相接或分离时，分别沿左线末端、右线起始处估计方向
+        left, right = sorted((pa, pb), key=lambda p: p[0, 0])
+        distance = abs(left[-1, 1] - right[0, 1])
+        angle, error = endpoint_geometry(left, right)
+        if geometry == "legacy":  # 仅用于复现实验早期的几何特征
+            angle = 0.0
+    span = signed_overlap if geometry == "signed" else overlap_x
+    features = [float(distance), float(angle), float(span), frame_gap,
+                min(a["score"], b["score"])]
     if use_endpoint:
-        features.append(endpoint_error(pa, pb))  # 消融实验第6维
+        features.append(error)  # 消融实验第6维
         if use_overlap:
             # 第7维：重叠长度占较短折线 X 跨度的比例，ordered 已保证 X 严格递增
             shorter = min(pa[-1, 0] - pa[0, 0], pb[-1, 0] - pb[0, 0])
@@ -96,12 +102,12 @@ def prepare(scene):
             obs["station_m"] = frame["station_m"]
 
 #为当前帧寻找过去可能相匹配的线
-def frame_candidates(scene, index, lookback=3, use_endpoint=True, use_overlap=True):
+def frame_candidates(scene, index, lookback=3, use_endpoint=True, use_overlap=True, geometry="signed"):
     frames = scene["frames"]
     for previous in frames[max(0, index - lookback):index]:
         for old in previous["observations"]:
             for new in frames[index]["observations"]:
-                features = candidate_features(old, new, frames[index]["frame_id"] - previous["frame_id"], use_endpoint, use_overlap)
+                features = candidate_features(old, new, frames[index]["frame_id"] - previous["frame_id"], use_endpoint, use_overlap, geometry)
                 if features is not None:
                     yield old, new, features
 
@@ -111,6 +117,7 @@ def sigmoid(x):
 
 
 def train(args):
+    geometry = getattr(args, "geometry", "signed")
     # 默认七维模型使用加权二元交叉熵；旧五、六维复现实验默认仍为等权。
     neg_weight = getattr(args, "neg_weight", None)
     if neg_weight is None:
@@ -126,7 +133,7 @@ def train(args):
         for index in range(len(scene["frames"])):
             for old, new, feat in frame_candidates(
                     scene, index, use_endpoint=not getattr(args, "baseline", False),
-                    use_overlap=not getattr(args, "endpoint_only", False)):
+                    use_overlap=not getattr(args, "endpoint_only", False), geometry=geometry):
                 xs.append(feat)
                 ys.append(float(labels[old["id"]] is not None and labels[old["id"]] == labels[new["id"]]))
     if not xs or len(set(ys)) < 2:
@@ -158,8 +165,8 @@ def train(args):
             b -= 0.05 * dz.sum(axis=0)
             v -= 0.05 * hidden.T @ gradient
             c -= 0.05 * gradient.sum(axis=0)
-    save(args.output, {name: value.tolist() for name, value in
-                      zip(("mean", "scale", "w", "b", "v", "c"), (mean, scale, w, b, v, c))})
+    save(args.output, {"geometry": geometry, **{name: value.tolist() for name, value in
+                      zip(("mean", "scale", "w", "b", "v", "c"), (mean, scale, w, b, v, c))}})
     print(f"Trained on {len(x)} pairs, positives {int(y.sum())}")
 
 #标线合并，实验内容
@@ -216,7 +223,16 @@ def fuse_track(observations, fusion="equal"):
 def predict(args):
     if args.method == "mlp" and args.model is None:
         raise ValueError("--model is required for mlp")
-    model = {k: np.asarray(v) for k, v in read(args.model).items()} if args.model else {}
+    data = read(args.model) if args.model else {}
+    saved = data.pop("geometry", None)
+    requested = getattr(args, "geometry", None)
+    if saved and requested and requested != saved:
+        raise ValueError("Requested geometry differs from the training features")
+    if data and not saved and not requested:
+        import warnings
+        warnings.warn("旧模型未记录特征版本，默认使用 local；复现 my_runs5 请指定 --geometry legacy")
+    geometry = saved or requested or ("local" if data else "signed")
+    model = {k: np.asarray(v) for k, v in data.items()}
     dims = len(model["mean"]) if args.method == "mlp" else 5
     if dims not in (5, 6, 7):
         raise ValueError("Expected a 5-, 6- or 7-feature MLP")
@@ -234,7 +250,7 @@ def predict(args):
         for index, frame in enumerate(scene["frames"]):
             offers = []
             if args.method != "stack":
-                for old, new, feat in frame_candidates(scene, index, use_endpoint=dims >= 6, use_overlap=dims == 7):
+                for old, new, feat in frame_candidates(scene, index, use_endpoint=dims >= 6, use_overlap=dims == 7, geometry=geometry):
                     if args.method == "rule":
                         score = float(np.exp(-feat[0] * 0.5 - 2 * feat[1]))
                     else:
@@ -432,6 +448,10 @@ def main():
         sub.add_argument("--output", required=True, type=Path)
         if name in {"train", "evaluate", "plot"}:
             sub.add_argument("--truth", required=name != "plot", type=Path)
+        if name in {"train", "predict"}:
+            sub.add_argument("--geometry", choices=["legacy", "local", "signed"],
+                             default="signed" if name == "train" else None,
+                             help="早期版本、局部方向、局部方向及有符号重叠。新模型预测时自动读取")
         if name == "train":
             group = sub.add_mutually_exclusive_group()
             group.add_argument("--baseline", action="store_true", help="仅用原5维特征")
