@@ -1,0 +1,2 @@
+﻿method,folder,precision,recall,false_merge_rate,coverage,duplicate_coverage_x_m,matched_lateral_mae_m
+confidence,my_runs7,0.984251968503937,1.0,0.0,0.8484417005427418,43.5,0.2688837215548165

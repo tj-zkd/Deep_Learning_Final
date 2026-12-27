@@ -164,8 +164,8 @@ def train(args):
 
 #标线合并，实验内容
 ###############################################################################################################
-def fuse_track(observations):
-    """Extension point. Compare equal weights with a justified update rule."""
+def fuse_track(observations, fusion="equal"):
+    """固定轨迹后逐点加权，保持原有插值与分段方式。"""
     if len(observations) == 1:
         return [observations[0]["points"].tolist()]
     intervals = [obs["points"] for obs in observations]
@@ -177,9 +177,18 @@ def fuse_track(observations):
     for obs in observations:
         points = obs["points"]
         valid = (xs >= points[0, 0]) & (xs <= points[-1, 0])
-        values[valid] += np.interp(xs[valid], points[:, 0], points[:, 1])
-        support[valid] += 1
-    # 融合插值改动：同一轨迹内的首尾线性插值，保留有观测处的等权平均。
+        # 加分项二：只改变同一 X 位置各次观测的权重
+        if fusion == "distance":
+            weight = 1.0 / (1.0 + np.abs(xs[valid] - obs["station_m"]))
+        elif fusion == "confidence":
+            weight = max(float(obs["score"]), 1e-12)
+        elif fusion == "equal":
+            weight = 1.0
+        else:
+            raise ValueError(f"Unknown fusion method: {fusion}")
+        values[valid] += weight * np.interp(xs[valid], points[:, 0], points[:, 1])
+        support[valid] += weight
+    # 融合插值改动：同一轨迹内的首尾线性插值，保留有观测处的加权平均。
     max_gap_m = 3.0  # 按原始端点的 X 间距判断，设为 0 可关闭补线。
     valid = support > 0
     ys = np.divide(values, support, out=np.zeros_like(values), where=valid)
@@ -249,7 +258,7 @@ def predict(args):
                     owner[obs["id"]] = len(tracks)
                     tracks.append([obs])
         vectors = [{"map_instance_id": index, "source_ids": [obs["id"] for obs in track],
-                    "parts_xy_m": fuse_track(track)} for index, track in enumerate(tracks)]
+                    "parts_xy_m": fuse_track(track, getattr(args, "fusion", "equal"))} for index, track in enumerate(tracks)]
         result.append({"scene_id": scene["scene_id"], "vectors": vectors,
                        "accepted_pairs": accepted, "candidate_scores": scores})
     save(args.output, {"method": args.method, "threshold": args.threshold, "jitter_m": args.jitter,
@@ -433,6 +442,7 @@ def main():
             sub.add_argument("--method", required=True, choices=["stack", "rule", "mlp"])
             sub.add_argument("--model", type=Path)
             sub.add_argument("--threshold", type=float, default=0.5)
+            sub.add_argument("--fusion", choices=["equal", "distance", "confidence"], default="equal")
             sub.add_argument("--jitter", type=float, default=0.0)
             sub.add_argument("--bias", type=float, default=0.0)
             sub.add_argument("--seed", type=int, default=42)
