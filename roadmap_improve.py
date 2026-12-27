@@ -111,6 +111,13 @@ def sigmoid(x):
 
 
 def train(args):
+    # 默认七维模型使用加权二元交叉熵；旧五、六维复现实验默认仍为等权。
+    neg_weight = getattr(args, "neg_weight", None)
+    if neg_weight is None:
+        legacy = getattr(args, "baseline", False) or getattr(args, "endpoint_only", False)
+        neg_weight = 1.0 if legacy else 2.0
+    if not np.isfinite(neg_weight) or neg_weight <= 0:
+        raise ValueError("--neg-weight must be finite and positive")
     lookup = {s["scene_id"]: s["obs_to_ref"] for s in read(args.truth)}
     xs, ys = [], []
     for scene in read(args.input):
@@ -141,7 +148,9 @@ def train(args):
             batch = order[start:start + 128]
             z = x[batch] @ w + b
             hidden = np.maximum(z, 0)
-            gradient = (sigmoid(hidden @ v + c) - y[batch]) / len(batch)
+            # 正样本权重为1，负样本权重可调。按权重之和归一化。
+            weights = np.where(y[batch] == 1, 1.0, neg_weight)
+            gradient = (sigmoid(hidden @ v + c) - y[batch]) * weights / weights.sum()
 
             #反向传播
             dz = (gradient @ v.T) * (z > 0)
@@ -418,6 +427,7 @@ def main():
             group = sub.add_mutually_exclusive_group()
             group.add_argument("--baseline", action="store_true", help="仅用原5维特征")
             group.add_argument("--endpoint-only", action="store_true", help="用6维特征，默认7维含重叠比例")
+            sub.add_argument("--neg-weight", type=float, help="负样本权重，7维默认2，设为1复现等权模型")
             sub.add_argument("--epochs", type=int, default=100)    #这里改训练轮数，个人不习惯用脚本
         if name == "predict":
             sub.add_argument("--method", required=True, choices=["stack", "rule", "mlp"])
