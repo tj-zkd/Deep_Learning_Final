@@ -49,7 +49,7 @@ def endpoint_error(pa, pb):
     return float((forward + backward) / 2)
 
 
-def candidate_features(a, b, frame_gap, use_endpoint=True):
+def candidate_features(a, b, frame_gap, use_endpoint=True, use_overlap=True):
     """Extension point. Add one feature and test it in an ablation."""
     pa, pb = a["points"], b["points"]
     lo, hi = max(pa[0, 0], pb[0, 0]), min(pa[-1, 0], pb[-1, 0])
@@ -82,6 +82,10 @@ def candidate_features(a, b, frame_gap, use_endpoint=True):
             min(a["score"], b["score"])]     #5个特征：y轴差距，角度差，重叠长度，帧间隔，置信分数
     if use_endpoint:
         features.append(endpoint_error(pa, pb))  # 消融实验第6维
+        if use_overlap:
+            # 第7维：重叠长度占较短折线 X 跨度的比例，ordered 已保证 X 严格递增
+            shorter = min(pa[-1, 0] - pa[0, 0], pb[-1, 0] - pb[0, 0])
+            features.append(float(overlap_x / shorter))
     return features
 
 #候选解放到scene里
@@ -92,12 +96,12 @@ def prepare(scene):
             obs["station_m"] = frame["station_m"]
 
 #为当前帧寻找过去可能相匹配的线
-def frame_candidates(scene, index, lookback=3, use_endpoint=True):
+def frame_candidates(scene, index, lookback=3, use_endpoint=True, use_overlap=True):
     frames = scene["frames"]
     for previous in frames[max(0, index - lookback):index]:
         for old in previous["observations"]:
             for new in frames[index]["observations"]:
-                features = candidate_features(old, new, frames[index]["frame_id"] - previous["frame_id"], use_endpoint)
+                features = candidate_features(old, new, frames[index]["frame_id"] - previous["frame_id"], use_endpoint, use_overlap)
                 if features is not None:
                     yield old, new, features
 
@@ -113,7 +117,9 @@ def train(args):
         prepare(scene)
         labels = lookup[scene["scene_id"]]
         for index in range(len(scene["frames"])):
-            for old, new, feat in frame_candidates(scene, index, use_endpoint=not getattr(args, "baseline", False)):
+            for old, new, feat in frame_candidates(
+                    scene, index, use_endpoint=not getattr(args, "baseline", False),
+                    use_overlap=not getattr(args, "endpoint_only", False)):
                 xs.append(feat)
                 ys.append(float(labels[old["id"]] is not None and labels[old["id"]] == labels[new["id"]]))
     if not xs or len(set(ys)) < 2:
@@ -193,7 +199,9 @@ def predict(args):
     if args.method == "mlp" and args.model is None:
         raise ValueError("--model is required for mlp")
     model = {k: np.asarray(v) for k, v in read(args.model).items()} if args.model else {}
-    use_endpoint = args.method == "mlp" and len(model["mean"]) == 6
+    dims = len(model["mean"]) if args.method == "mlp" else 5
+    if dims not in (5, 6, 7):
+        raise ValueError("Expected a 5-, 6- or 7-feature MLP")
     result = []
     rng = np.random.default_rng(args.seed)
     for scene in read(args.input):
@@ -208,7 +216,7 @@ def predict(args):
         for index, frame in enumerate(scene["frames"]):
             offers = []
             if args.method != "stack":
-                for old, new, feat in frame_candidates(scene, index, use_endpoint=use_endpoint):
+                for old, new, feat in frame_candidates(scene, index, use_endpoint=dims >= 6, use_overlap=dims == 7):
                     if args.method == "rule":
                         score = float(np.exp(-feat[0] * 0.5 - 2 * feat[1]))
                     else:
@@ -407,7 +415,9 @@ def main():
         if name in {"train", "evaluate", "plot"}:
             sub.add_argument("--truth", required=name != "plot", type=Path)
         if name == "train":
-            sub.add_argument("--baseline", action="store_true", help="仅用原5维特征；默认增加端点外推误差")
+            group = sub.add_mutually_exclusive_group()
+            group.add_argument("--baseline", action="store_true", help="仅用原5维特征")
+            group.add_argument("--endpoint-only", action="store_true", help="用6维特征，默认7维含重叠比例")
             sub.add_argument("--epochs", type=int, default=100)    #这里改训练轮数，个人不习惯用脚本
         if name == "predict":
             sub.add_argument("--method", required=True, choices=["stack", "rule", "mlp"])
