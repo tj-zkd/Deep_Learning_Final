@@ -184,7 +184,7 @@ def fuse_track(observations, fusion="equal"):
     for obs in observations:
         points = obs["points"]
         valid = (xs >= points[0, 0]) & (xs <= points[-1, 0])
-        # 加分项二：只改变同一 X 位置各次观测的权重
+        # 只改变同一X位置各次观测的权重
         if fusion == "distance":
             weight = 1.0 / (1.0 + np.abs(xs[valid] - obs["station_m"]))
         elif fusion == "confidence":
